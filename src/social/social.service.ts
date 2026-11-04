@@ -5,7 +5,7 @@ import { RealtimeService } from '../realtime/realtime.service';
 
 interface AccountRow {
   account_id: string;
-  login_id: string;
+  login_id: string | null;
   name: string;
 }
 
@@ -16,9 +16,9 @@ interface RequestRow {
   status: string;
   created_at: Date | string;
   updated_at: Date | string;
-  requester_login_id?: string;
+  requester_login_id?: string | null;
   requester_name?: string;
-  recipient_login_id?: string;
+  recipient_login_id?: string | null;
   recipient_name?: string;
 }
 
@@ -352,11 +352,11 @@ export class SocialService {
       id: row.id,
       requester: {
         id: row.requester_account_id,
-        ...(row.requester_login_id ? { loginId: row.requester_login_id, name: row.requester_name } : {}),
+        ...(row.requester_login_id !== undefined ? { loginId: row.requester_login_id, name: row.requester_name } : {}),
       },
       recipient: {
         id: row.recipient_account_id,
-        ...(row.recipient_login_id ? { loginId: row.recipient_login_id, name: row.recipient_name } : {}),
+        ...(row.recipient_login_id !== undefined ? { loginId: row.recipient_login_id, name: row.recipient_name } : {}),
       },
       status: row.status,
       createdAt: new Date(row.created_at).toISOString(),

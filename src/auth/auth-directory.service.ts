@@ -4,7 +4,7 @@ import { DatabaseService } from '../database/database.service';
 
 interface DirectoryAccount {
   id: string;
-  loginId: string;
+  loginId: string | null;
   name: string;
   status?: string;
 }
@@ -60,11 +60,11 @@ export class AuthDirectoryService {
       }
       const row = candidate as Record<string, unknown>;
       return typeof row.id === 'string'
-        && typeof row.loginId === 'string'
+        && (row.loginId === null || (typeof row.loginId === 'string' && Boolean(row.loginId.trim())))
         && typeof row.name === 'string'
         && (row.status === undefined || row.status === 'active')
         && (exactMatch === 'loginId'
-          ? row.loginId.toLowerCase() === query.toLowerCase()
+          ? typeof row.loginId === 'string' && row.loginId.toLowerCase() === query.toLowerCase()
           : row.name.toLowerCase() === query.toLowerCase());
     });
     for (const account of accounts.slice(0, 20)) {

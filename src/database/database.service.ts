@@ -54,7 +54,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, Queryable
     await this.query(`
       CREATE TABLE IF NOT EXISTS chat_accounts (
         account_id text PRIMARY KEY,
-        login_id text NOT NULL,
+        login_id text NULL,
         name text NOT NULL,
         presence_preference text NOT NULL DEFAULT 'online'
           CHECK (presence_preference IN ('online', 'away', 'invisible')),
@@ -62,6 +62,8 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, Queryable
         updated_at timestamptz NOT NULL DEFAULT now()
       )
     `);
+    await this.query('ALTER TABLE chat_accounts ALTER COLUMN login_id DROP NOT NULL');
+    await this.query("UPDATE chat_accounts SET login_id = NULL WHERE login_id = ''");
     await this.query('CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_accounts_login_id ON chat_accounts(login_id)');
     await this.query('CREATE INDEX IF NOT EXISTS idx_chat_accounts_name ON chat_accounts(name)');
 

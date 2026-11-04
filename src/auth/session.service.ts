@@ -7,7 +7,7 @@ import { ChatSession, SourceIdentity } from './auth.types';
 interface SessionRow {
   id: string;
   account_id: string;
-  login_id: string;
+  login_id: string | null;
   name: string;
   service_key: string;
   expires_at: Date | string;

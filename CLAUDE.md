@@ -14,6 +14,8 @@ Canonical workspace principles: [`../CLAUDE.md`](../CLAUDE.md), DEVELOPMENT PRIN
 - 서비스 BFF가 보관 중인 auth access token을 `POST /api/session/exchange`로 전달한다. 브라우저/앱에는 반환된 짧은 opaque chat token만 전달한다.
 - RS256 signature/JWKS, issuer, expiry, `service:<key>` audience, `https://lafamila.xyz/claims/service.key` 일치 및 `AUTH_ALLOWED_SERVICE_KEYS`를 모두 검증한다. 임의 accountId 입력으로 로그인하지 않는다.
 - auth `sub`가 모든 서비스에서 공유하는 계정 ID다. chat token은 SHA-256 해시로만 저장하고 source access token보다 오래 유효하지 않다.
+- `https://lafamila.xyz/claims/local_login_id`가 있으면 실제 local ID인 문자열 또는 `null`을 그대로 identity로 사용한다. `null`은 소셜 전용 계정이며 `preferred_username`/email로 대체하지 않는다. 이 claim이 **없을 때만** 기존 `preferred_username` 검증/사용을 유지한다. 잘못된 명시 claim(빈 문자열, 다른 타입)은 401이다. Auth의 `preferred_username = loginId ?? email`은 표시 문자열이지 새 토큰의 local ID가 아니다.
+- Session/profile/검색/친구/차단/대화의 `loginId`는 `string | null`이다. 이름 검색은 `loginId: null`인 directory 계정도 가져오며, 친구 요청 목록은 ID가 없어도 `name`과 명시 `loginId: null`을 유지한다. 계정 연결/인가는 항상 `sub`/account ID 기준이다. Game BFF의 chat bridge는 이미 nullable ID를 허용하며 공통 fetch 클라이언트도 null을 보존한다.
 - Chat 자체 OIDC callback/login page는 필요 없다. 이용 서비스의 OIDC 로그인·refresh·access-denied 정책을 그대로 사용한다. Chat은 유효한 허용 서비스의 `visitor`를 포함한 로그인 계정에 열려 있다.
 - Chat의 별도 `chat` 서비스 등록은 전역 계정 검색용 backend credential(`account.search`)을 발급받기 위한 것이다. baseline `visitor`/`superadmin` 정의는 auth가 관리한다. Credential이 없으면 이미 chat에 접속한 계정만 조회한다.
 - 클라이언트 secret/서비스 credential/OAuth refresh token은 클라이언트에 노출하지 않는다. 기존 game 친구 DB는 자동 이전하지 않는다.
@@ -21,6 +23,8 @@ Canonical workspace principles: [`../CLAUDE.md`](../CLAUDE.md), DEVELOPMENT PRIN
 ## Ownership And Storage
 
 - PostgreSQL 별도 DB `teddy_chat`: profiles, hashed sessions, friend requests, friendships, blocks, messages, read markers.
+- `chat_accounts.login_id`는 nullable이다. 기존 unique index는 실제 local ID의 중복을 막고 PostgreSQL 기본 동작으로 여러 `NULL`을 허용한다. 빈 문자열이나 email 표시 alias를 새 ID로 저장하지 않는다. 단, claim이 없는 legacy 토큰의 `preferred_username` 동작은 호환성을 위해 유지한다.
+- Schema 변경은 `DatabaseService.migrate()`의 기존 startup DDL 패턴을 따른다. 새 테이블은 nullable로 생성하고, 기존 테이블은 `ALTER COLUMN login_id DROP NOT NULL` 후 정확히 `''`인 legacy sentinel만 `NULL`로 바꾼다. 테이블/인덱스 재생성이나 관계/session/message 초기화는 하지 않는다. 기존 email 형태의 값은 실제 local ID일 수도 있으므로 일괄 삭제하지 않고, 해당 계정의 새 claim 또는 directory 결과로 갱신한다.
 - Redis namespace: presence TTL, distributed pub/sub, rate limits. Root compose에는 앱을 추가하지 않는다.
 - `src/auth/`: token exchange/session guard. `src/social/`: friendship/directory. `src/messages/`: durable DMs/read state/extensions. `src/realtime/`: presence, SSE, Redis recovery.
 - 관계 변경·차단·메시지 인가는 account pair transaction lock을 공유한다. 읽기와 realtime 전달에도 block/privacy 검증을 유지한다.
@@ -33,6 +37,10 @@ Canonical workspace principles: [`../CLAUDE.md`](../CLAUDE.md), DEVELOPMENT PRIN
 Node 24 권장. `npm ci`, `npm run start:dev`, `npm run build`, `npm test`.
 
 Integration: `CHAT_INTEGRATION_TESTS=1 TEST_DATABASE_URL=postgres://.../chat_test_isolated TEST_REDIS_URL=redis://localhost:6379 npm test`. 테스트 DB는 폐기 가능한 전용 DB여야 한다. 기존 사용자 DB에 테스트를 실행하거나 Redis FLUSHDB를 실행하지 않는다.
+
+Identity/DDL만 검증할 때는 build 후 `CHAT_INTEGRATION_TESTS=1 TEST_DATABASE_URL=postgres://.../chat_test_isolated node --test test/identity-database.test.mjs`를 사용한다. Redis 없이 임의 전용 schema를 만들고 종료 시 그 schema만 정리한다. 새 schema/legacy NOT NULL upgrade의 반복 실행, 빈 ID 정규화와 기존 데이터 보존, 복수 null ID, email alias 충돌 방지, 실제 local ID unique, directory 이름 검색과 social 응답을 검증한다. 기본 suite는 서명된 JWT의 새 claim/legacy/malformed 경로 및 nullable client/session/응답 회귀를 포함한다. 별도 lint script는 없으며 `tsc --noEmit`과 `git diff --check`로 정적 검사를 보완한다.
+
+배포 순서: chat 전용 DB 백업 → 이 버전의 startup DDL 적용/nullable 확인 → Auth의 새 claim 발행(별도 담당). ALTER는 table lock을 요청하고 `''` 정규화 UPDATE가 있으므로 배포 창에서 수행한다. startup SQL은 재실행 가능하다. 새 null 계정이 생긴 뒤 NOT NULL로 되돌리거나 이를 전제하는 구버전으로 롤백하지 않는다. 기존 alias 캐시는 재교환/directory 조회 시 바로잡힌다. 새 환경변수는 없다. 이번 호환성 작업은 다른 repo나 live DB를 변경하지 않는다.
 
 검토 기준: build와 기본 테스트, 격리 PostgreSQL/Redis 통합 테스트, issuer/audience/expiry, 친구 인가·차단 경쟁, 메시지 멱등성·cursor/read marker, 복수 서비스 presence·invisible, 서비스 전용 이벤트 격리, 로그아웃/만료/Redis 재연결 복구. 실행 테스트는 로컬 Node로 하고 Docker build는 사용자가 요청했을 때만 진행한다. 테스트 후 직접 시작한 프로세스만 종료한다.
 

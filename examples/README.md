@@ -42,6 +42,8 @@ Keep the chat token in memory and do not put it in URL query strings, logs, anal
 
 Use `chat.request('/path', { method, body, signal })` for the documented routes. Each API call automatically obtains/renews a chat session through `getSession`. HTTP 401 gets one renewal attempt; other errors are returned to the caller. Message sends are not blindly retried after a network error: resend with the **same** `clientMessageId` to prevent duplicate durable messages.
 
+Public accounts use `{id, loginId: string | null, name}`. Social-only accounts have no local login ID: preserve `null`, display `name`, search by name, and key relationships by `id`. Do not substitute email/display aliases for `loginId`. Friend-request lists and conversation peers keep their names even when the ID is null. The game-platform bridge already accepts nullable IDs; this client preserves them unchanged.
+
 The event generator reconnects with bounded backoff. It invokes `onConnect` on every connection because Redis pub/sub is not a message-history store. Cancel its `AbortController` when logging out or disposing a screen. Render message text as text, not HTML.
 
 ## Native Clients

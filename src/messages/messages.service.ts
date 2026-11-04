@@ -128,7 +128,7 @@ export class MessagesService {
   async conversations(accountId: string) {
     const result = await this.db.query<{
       peer_account_id: string;
-      login_id: string;
+      login_id: string | null;
       name: string;
       message_id: string | null;
       message_sequence: string | null;

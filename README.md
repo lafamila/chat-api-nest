@@ -52,6 +52,12 @@ npm run start:dev
 
 친구/메시지의 identity는 auth의 계정 ID다. 같은 계정으로 여러 서비스에서 연결하면 같은 친구·대화 목록을 받는다. 기존 game 친구/초대/이모티콘 데이터와 UI는 자동으로 교체하지 않는다.
 
+### Nullable Local ID
+
+공개 계정은 `{id, loginId: string | null, name}`이다. 소셜 전용 계정은 `loginId: null`이며 ID 대신 `name`으로 검색할 수 있다. 이름 표시/친구 요청/대화 목록은 local ID의 유무와 무관하다. 계정 키는 항상 `id`이며 email이나 표시 이름으로 대체하지 않는다.
+
+Auth의 `https://lafamila.xyz/claims/local_login_id`가 있으면 문자열 또는 명시 `null`을 사용한다. 이 claim이 없을 때만 legacy `preferred_username`을 사용한다. 명시 claim이 잘못된 타입/빈 문자열이면 401이다. 새 토큰의 `preferred_username = loginId ?? email`은 표시용이므로 local ID로 저장하지 않는다. Game BFF bridge는 이미 nullable ID를 허용하며 공통 fetch 클라이언트도 값을 그대로 전달한다.
+
 ## REST API
 
 모든 경로는 `/api` 기준이다. `/health`와 `/session/exchange`를 제외하면 chat Bearer session이 필요하다.
@@ -105,13 +111,23 @@ npm test
 CHAT_INTEGRATION_TESTS=1 \
 TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/chat_test_isolated \
 TEST_REDIS_URL=redis://localhost:6379 npm test
+# Redis 없이 identity와 DDL upgrade만 검증 (build 이후):
+CHAT_INTEGRATION_TESTS=1 \
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/chat_test_isolated \
+node --test test/identity-database.test.mjs
 ```
 
 Integration test는 지정한 테스트 DB의 chat 테이블을 초기화한다. Redis는 테스트 전용 임의 namespace만 사용하며 shared DB를 flush하지 않는다. JWT 검증, 계정 범위, 친구 요청/차단, 메시지 멱등성·pagination·읽음, 여러 서비스 presence, invisible, 전용 이벤트 격리 및 Redis 장애 복구를 검증한다.
 
+Identity 전용 테스트는 임의 schema만 생성/정리한다. 신규 nullable DDL, legacy NOT NULL/`''` upgrade 반복 실행과 데이터 보존, 복수 null cache 계정, email alias 비충돌, 실제 ID unique 및 이름 검색/친구/대화 응답을 검증한다. 기본 테스트는 새 claim 우선순위, legacy token, 잘못된 claim 거부 및 nullable client 응답을 검증한다. 정적 검사는 `npx tsc --noEmit`과 `git diff --check`로 실행한다(lint script 없음).
+
 ## 배포
 
 독립 repo의 `Dockerfile`을 사용한다. Root compose에 이 앱을 추가하지 않는다.
+
+Nullable ID rollout: chat 전용 DB를 백업한 뒤 이 버전을 먼저 배포한다. 기존 startup migration이 `login_id`의 NOT NULL을 해제하고 정확히 `''`만 NULL로 정규화한다. 기존 unique index는 유지되며 여러 NULL은 허용하지만 실제 ID 중복은 거부한다. 계정/관계/메시지/session은 보존하고 초기화하지 않는다. ALTER의 table lock과 normalization UPDATE를 고려해 배포 창을 잡는다. 그 다음 Auth 담당자가 새 claim을 발행한다. 새 환경변수는 없다.
+
+기존 email 형태의 cache 값은 실제 ID와 구분할 수 없어 일괄 변경하지 않는다. 해당 계정의 새 토큰 교환 또는 directory 조회가 실제 ID/null로 갱신한다. claim 없는 토큰의 alias 동작은 legacy 호환 범위이므로 Auth rollout 후 소비 서비스의 토큰 갱신도 필요하다. NULL 데이터가 생긴 뒤 NOT NULL 복원/구버전 롤백은 지원하지 않는다. 이 문서의 절차는 배포용이며 개발 테스트로 live DB에 적용하지 않는다.
 
 ```bash
 docker build -t chat-api-nest .

@@ -4,6 +4,16 @@ import { ChatClient, parseEventStream } from '../examples/chat-client.mjs';
 
 const session = (token = 'chat-only') => ({ token, expiresAt: new Date(Date.now() + 60_000).toISOString() });
 
+test('client keeps nullable public account IDs without display alias substitution', async () => {
+  const account = { id: 'social', loginId: null, name: 'Social Person' };
+  const client = new ChatClient({
+    baseUrl: 'https://chat.example/api', getSession: async () => ({ ...session(), account }),
+    fetchImpl: async () => Response.json({ friends: [account] }),
+  });
+  assert.deepEqual((await client.credentials()).account, account);
+  assert.deepEqual(await client.request('/friends'), { friends: [account] });
+});
+
 test('concurrent API calls share exchange and keep chat credentials out of URLs', async () => {
   let exchanges = 0;
   const client = new ChatClient({ baseUrl: 'https://chat.example/api', getSession: async () => { exchanges++; return session(); }, fetchImpl: async (url, options) => {

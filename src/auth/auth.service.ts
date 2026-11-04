@@ -1,7 +1,7 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { createRemoteJWKSet, jwtVerify, JWTVerifyGetKey } from 'jose';
 import { env, intEnv, listEnv } from '../config/env';
-import { SERVICE_CLAIM, SourceIdentity } from './auth.types';
+import { LOCAL_LOGIN_ID_CLAIM, SERVICE_CLAIM, SourceIdentity } from './auth.types';
 
 @Injectable()
 export class AuthService {
@@ -35,7 +35,7 @@ export class AuthService {
       }
       return {
         accountId: result.payload.sub,
-        loginId: this.requiredClaim(claims.preferred_username, 'preferred_username'),
+        loginId: this.localLoginId(claims),
         name: this.requiredClaim(claims.name, 'name'),
         serviceKey,
         permission,
@@ -56,6 +56,14 @@ export class AuthService {
       throw new Error(`Token is missing ${name}`);
     }
     return value.trim();
+  }
+
+  private localLoginId(claims: Record<string, unknown>): string | null {
+    if (!Object.prototype.hasOwnProperty.call(claims, LOCAL_LOGIN_ID_CLAIM)) {
+      return this.requiredClaim(claims.preferred_username, 'preferred_username');
+    }
+    const value = claims[LOCAL_LOGIN_ID_CLAIM];
+    return value === null ? null : this.requiredClaim(value, LOCAL_LOGIN_ID_CLAIM);
   }
 
   private async getJwks(): Promise<JWTVerifyGetKey> {
