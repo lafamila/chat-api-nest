@@ -45,3 +45,9 @@ Identity/DDL만 검증할 때는 build 후 `CHAT_INTEGRATION_TESTS=1 TEST_DATABA
 검토 기준: build와 기본 테스트, 격리 PostgreSQL/Redis 통합 테스트, issuer/audience/expiry, 친구 인가·차단 경쟁, 메시지 멱등성·cursor/read marker, 복수 서비스 presence·invisible, 서비스 전용 이벤트 격리, 로그아웃/만료/Redis 재연결 복구. 실행 테스트는 로컬 Node로 하고 Docker build는 사용자가 요청했을 때만 진행한다. 테스트 후 직접 시작한 프로세스만 종료한다.
 
 REST/SSE 세부 규격과 환경변수는 [README.md](README.md), 재사용 가능한 fetch 클라이언트는 [examples](examples/README.md)를 따른다.
+
+## Build Artifact Retention
+
+워크스페이스 루트 [CLAUDE.md 원칙 25](../CLAUDE.md)와 로컬 [.build-artifacts.json](./.build-artifacts.json)을 빌드 산출물 목록의 canonical 기준으로 삼는다. 공용 `$build-artifacts list|build|clean`을 사용하며 기본 동작은 `list`이고, 파일 수정 시각만으로 빌드 성공을 추정하지 않는다.
+
+직전 성공 빌드는 다음 빌드와 산출물 검증이 모두 성공할 때까지 보존하고, 성공 후 같은 그룹에서 대체된 직전 산출물만 삭제한다. 실패하면 직전 성공본을 복구하며 플랫폼·아키텍처·dev/prod·flavor·배포 형식은 서로 보존한다. 소스·assets·DB·사용자 데이터·비밀·dependencies·cache와 실행 중인 runtime 또는 설치된 앱 복사본은 정리 대상이 아니다.
