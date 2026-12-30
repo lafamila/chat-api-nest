@@ -16,6 +16,7 @@ ENV NODE_ENV=production
 COPY package*.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY scripts/validate-production-env.mjs ./scripts/validate-production-env.mjs
 EXPOSE 3044
 USER node
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \

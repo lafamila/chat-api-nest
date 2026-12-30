@@ -35,7 +35,7 @@ npm run start:dev
 
 `game-platform-api-nest`의 `POST /api/chat/session`이 실제 BFF 예제다. Game 서버의 `CHAT_API_URL`을 이 서버 주소로 설정한다. 브라우저가 접속할 chat 공개 주소는 별도로 설정한다.
 
-전역 계정 검색은 auth `/service`에서 다음 사양으로 chat 자체를 등록·승인하고 발급되는 credential을 chat 서버에 설정한다. OIDC client는 필요하지 않다.
+전역 계정 검색은 OhAuth `https://auth.lafamila.xyz/login` 또는 루트 `/`에서 root superadmin 로그인·OTP 인증 후 `/service`에서 category `communication`으로 다음 사양을 요청·승인하고 발급되는 원문 key ID/secret을 chat 서버에만 설정한다. Chat 자체 OIDC client/client secret은 필요하지 않다. 상세 절차는 [운영 배포 가이드](docs/deployment.md#선택형-전역-계정-검색)를 따른다.
 
 ```json
 {
@@ -105,6 +105,8 @@ SSE는 `event: <type>`과 JSON `data: {type, occurredAt, data}` 형식이다. `r
 ## 검증
 
 ```bash
+# 배포 환경 검증기만 오프라인 테스트 (build/DB/Redis 불필요):
+node --test test/deploy-env.test.mjs
 npm run build
 npm test
 # 별도로 만든 폐기 가능한 테스트 DB만 지정한다.
@@ -123,16 +125,21 @@ Identity 전용 테스트는 임의 schema만 생성/정리한다. 신규 nullab
 
 ## 배포
 
-독립 repo의 `Dockerfile`을 사용한다. Root compose에 이 앱을 추가하지 않는다.
+독립 repo의 `Dockerfile`과 `scripts/deploy-prod.sh`를 사용한다. Root compose에 이 앱을 추가하지 않는다. NAS 경로·전체 운영 `.env`·Auth onboarding·SSE 설정·검증 및 rollback 한계는 [운영 배포 가이드](docs/deployment.md)를 따른다. `.env.example`은 localhost를 사용하는 개발용이며 운영 파일로 그대로 사용하지 않는다.
 
 Nullable ID rollout: chat 전용 DB를 백업한 뒤 이 버전을 먼저 배포한다. 기존 startup migration이 `login_id`의 NOT NULL을 해제하고 정확히 `''`만 NULL로 정규화한다. 기존 unique index는 유지되며 여러 NULL은 허용하지만 실제 ID 중복은 거부한다. 계정/관계/메시지/session은 보존하고 초기화하지 않는다. ALTER의 table lock과 normalization UPDATE를 고려해 배포 창을 잡는다. 그 다음 Auth 담당자가 새 claim을 발행한다. 새 환경변수는 없다.
 
 기존 email 형태의 cache 값은 실제 ID와 구분할 수 없어 일괄 변경하지 않는다. 해당 계정의 새 토큰 교환 또는 directory 조회가 실제 ID/null로 갱신한다. claim 없는 토큰의 alias 동작은 legacy 호환 범위이므로 Auth rollout 후 소비 서비스의 토큰 갱신도 필요하다. NULL 데이터가 생긴 뒤 NOT NULL 복원/구버전 롤백은 지원하지 않는다. 이 문서의 절차는 배포용이며 개발 테스트로 live DB에 적용하지 않는다.
 
 ```bash
-docker build -t chat-api-nest .
-docker run -d --name teddy-chat-api --restart unless-stopped \
-  --env-file .env -p 3044:3044 chat-api-nest
+cd /volume1/www/_System/chat-api-nest
+bash scripts/deploy-prod.sh --dry-run
+# DB 백업과 운영 .env 준비 후:
+bash scripts/deploy-prod.sh
+# Workspace checkout에 wrapper가 설치된 경우, workspace root에서:
+# bash .scripts/deploy-chat-prod.sh --dry-run
 ```
 
-실제 공개 도메인과 HTTPS는 배포 시 정한다. [개발 규칙](CLAUDE.md), [워크스페이스 연동 안내](../.docs/auth-chat-integration.md), [전체 계획](../.idea/completed/AUTH_WEBHOOK_SHARED_CHAT_PLAN.md) 참조.
+기본 이미지/컨테이너는 `chat-api-nest:latest`/`teddy-chat-api`, network는 `teddy-infra`, publish는 `127.0.0.1:3044`다. Dry-run은 Docker/Git을 실행하거나 비밀 값을 출력하지 않는다. 실제 배포는 네트워크가 차단된 새 이미지에서 운영 환경변수를 먼저 검증하고, 이전 컨테이너를 보존한 채 교체/health 확인 후 실패 시 컨테이너를 복구한다. DB 변경은 자동으로 되돌리지 않는다.
+
+실제 공개 도메인과 HTTPS는 배포 시 정한다. `chat.lafamila.xyz`는 예시일 뿐 확정 도메인이 아니다. [개발 규칙](CLAUDE.md), [워크스페이스 연동 안내](../.docs/auth-chat-integration.md), [전체 계획](../.idea/completed/AUTH_WEBHOOK_SHARED_CHAT_PLAN.md) 참조.

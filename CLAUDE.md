@@ -46,6 +46,17 @@ Identity/DDL만 검증할 때는 build 후 `CHAT_INTEGRATION_TESTS=1 TEST_DATABA
 
 REST/SSE 세부 규격과 환경변수는 [README.md](README.md), 재사용 가능한 fetch 클라이언트는 [examples](examples/README.md)를 따른다.
 
+## Production Deployment
+
+- 운영 절차와 전체 `.env` 형태는 [docs/deployment.md](docs/deployment.md)를 따른다. `.env.example`은 `NODE_ENV=development`인 로컬 템플릿이다. 비밀을 읽거나 커밋하지 않고 별도 deployed-env 파일을 만들지 않는다. 이번 배포 자산은 기존 환경 키만 사용한다.
+- NAS 기본 repo는 `/volume1/www/_System/chat-api-nest`. `CHAT_DEPLOY_ROOT`의 기본값은 상위 디렉터리 `/volume1/www/_System`이며 스크립트가 `/chat-api-nest`를 붙인다. Repo clone의 `scripts/deploy-prod.sh`가 기본 실행 경로이며 workspace wrapper가 있으면 같은 repo 스크립트를 호출한다. `bash scripts/deploy-prod.sh --dry-run`은 Docker/Git을 실행하지 않고 secret 값을 출력하지 않는다. 실제 배포/DB 작업/DNS 변경은 운영자가 수행한다.
+- 기본 network는 `teddy-infra`, 이미지 `chat-api-nest:latest`, 컨테이너 `teddy-chat-api`, publish `127.0.0.1:3044`. 컨테이너는 `NODE_ENV=production`, `PORT=3044`, `HOST=0.0.0.0`을 강제한다. DB는 `teddy-postgres:5432/teddy_chat`와 전용 비관리자 role(예: `chat_app`), Redis는 현재 인증 없는 내부 `teddy-redis:6379/0`와 `chat:prod` prefix를 사용한다.
+- `scripts/validate-production-env.mjs`는 순수 `validateProductionEnv(input)`에서 잘못된 **키 이름 배열만** 반환한다. CLI는 process env만 읽으며 성공 시 무출력/0, 실패 시 키 이름만 stderr/1이다. 파일·네트워크·DNS·DB·Redis/Auth에 접속하지 않는다. Runtime 이미지에는 이 validator 파일만 추가로 복사한다. 배포는 새 이미지의 network-none preflight를 통과한 뒤 `.State.Running=true`와 호스트 HTTP health JSON의 `ok=true`, `service=chat-api-nest`를 확인한다. `.State.Health.Status`를 배포 gate로 검사하지 않는다.
+- 검증기는 loopback/샘플 자격증명/공유 DB를 거부한다. Auth issuer는 실제 token issuer와 동일한 공개 HTTPS이며 내부 JWKS 전송 주소와 구분한다. 기본값은 공개 `https://auth.lafamila.xyz`, 내부 JWKS `http://auth-api-nest:3032/oauth/jwks`. HTTP는 운영자 소유의 신뢰된 내부 network만 허용한다. 오프라인 검사만으로 DNS·권한·신뢰·실제 issuer를 증명하지 않는다.
+- Chat은 OIDC client/secret이 필요 없다. Directory는 `https://auth.lafamila.xyz/login` 또는 `/`의 root superadmin 로그인·OTP 후 `/service`의 `chat`/category `communication`/`permissions=[]`/`oidcClients=[]`/`chat-directory` scope `account.search` 요청·승인으로 발급받는다. 원문 ID/secret은 서버 env에만 보관한다. ID+secret 둘 다 비어 있는 fallback은 허용하고 partial/sample 설정은 배포 전에 거부한다.
+- 배포 전에 운영자가 chat DB 백업과 복구 가능성을 확인한다. 이전 컨테이너는 교체 검증까지 보존하고 실패 시 복구하지만 **DB DDL은 rollback하지 않는다**. 기존 nullable ID migration과 구버전 호환 제한을 유지한다. 공개 도메인은 미확정이며 `chat.lafamila.xyz`는 예시일 뿐이다. HTTPS reverse proxy는 SSE buffering/cache를 끄고 충분한 read/idle timeout을 설정한다.
+- Validator 회귀 검증: `node --test test/deploy-env.test.mjs` (build/DB/Redis 불필요), 정적 구문 검사: `node --check scripts/validate-production-env.mjs`. 배포 셸 테스트와 전체 빌드/테스트는 담당 orchestrator가 별도로 검증한다.
+
 ## Build Artifact Retention
 
 워크스페이스 루트 [CLAUDE.md 원칙 25](../CLAUDE.md)와 로컬 [.build-artifacts.json](./.build-artifacts.json)을 빌드 산출물 목록의 canonical 기준으로 삼는다. 공용 `$build-artifacts list|build|clean`을 사용하며 기본 동작은 `list`이고, 파일 수정 시각만으로 빌드 성공을 추정하지 않는다.
