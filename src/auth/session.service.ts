@@ -1,7 +1,9 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { createHash, randomBytes } from 'node:crypto';
+import { allowsFeature, ChatFeature } from '../common/chat-feature';
 import { intEnv } from '../config/env';
 import { DatabaseService } from '../database/database.service';
+import { ChatPolicy, PolicyService } from '../policy/policy.service';
 import { ChatSession, SourceIdentity } from './auth.types';
 
 interface SessionRow {
@@ -15,7 +17,10 @@ interface SessionRow {
 
 @Injectable()
 export class SessionService {
-  constructor(private readonly db: DatabaseService) {}
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly policies: PolicyService,
+  ) {}
 
   async exchange(identity: SourceIdentity): Promise<{ token: string; session: ChatSession }> {
     const token = randomBytes(48).toString('base64url');
@@ -27,6 +32,9 @@ export class SessionService {
       throw new UnauthorizedException('Source token has expired');
     }
     const row = await this.db.transaction(async (client) => {
+      // Hold the policy read lock through insertion so a concurrent restriction
+      // either prevents this exchange or revokes the newly created session.
+      await this.policies.requireEnabled(identity.serviceKey, client);
       await client.query(
         `INSERT INTO chat_accounts (account_id, login_id, name)
          VALUES ($1, $2, $3)
@@ -45,7 +53,7 @@ export class SessionService {
     return { token, session: this.mapRow(row) };
   }
 
-  async requireToken(token: string | undefined): Promise<ChatSession> {
+  async requireToken(token: string | undefined, feature: ChatFeature = 'enabled'): Promise<ChatSession> {
     if (!token || token.length > 256) {
       throw this.unauthorized();
     }
@@ -64,6 +72,10 @@ export class SessionService {
     if (!row) {
       throw this.unauthorized();
     }
+    const policy = await this.policies.requireEnabled(row.service_key);
+    if (!allowsFeature(policy, feature)) {
+      throw new ForbiddenException({ code: 'CHAT_FEATURE_DISABLED', message: 'Chat feature is disabled', feature });
+    }
     return this.mapRow(row);
   }
 
@@ -77,16 +89,16 @@ export class SessionService {
     return (result.rowCount ?? 0) > 0;
   }
 
-  async isActive(sessionId: string, accountId: string): Promise<boolean> {
-    const row = await this.db.one<{ active: boolean }>(
-      `SELECT EXISTS(
-         SELECT 1 FROM chat_sessions
-         WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL
-           AND expires_at > now() AND source_expires_at > now()
-       ) AS active`,
+  async activePolicy(sessionId: string, accountId: string, serviceKey: string): Promise<ChatPolicy | null> {
+    const row = await this.db.one<{ service_key: string }>(
+      `SELECT service_key FROM chat_sessions
+       WHERE id = $1 AND account_id = $2 AND revoked_at IS NULL
+         AND expires_at > now() AND source_expires_at > now()`,
       [sessionId, accountId],
     );
-    return row?.active === true;
+    if (!row || row.service_key !== serviceKey) return null;
+    const policy = await this.policies.get(row.service_key);
+    return policy?.enabled ? policy : null;
   }
 
   private mapRow(row: SessionRow): ChatSession {

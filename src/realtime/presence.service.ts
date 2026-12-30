@@ -2,6 +2,8 @@ import { ForbiddenException, Injectable } from '@nestjs/common';
 import { intEnv } from '../config/env';
 import { DatabaseService } from '../database/database.service';
 import { ChatSession } from '../auth/auth.types';
+import { SessionService } from '../auth/session.service';
+import { allowsFeature } from '../common/chat-feature';
 import { RedisService } from './redis.service';
 
 export type PresencePreference = 'online' | 'away' | 'invisible';
@@ -26,6 +28,7 @@ export class PresenceService {
   constructor(
     private readonly redis: RedisService,
     private readonly db: DatabaseService,
+    private readonly sessions: SessionService,
   ) {}
 
   async connect(session: ChatSession, connectionId: string): Promise<void> {
@@ -44,7 +47,8 @@ export class PresenceService {
       throw new ForbiddenException('Presence connection is missing or expired');
     }
     const record = JSON.parse(raw) as ConnectionRecord;
-    if (record.accountId !== session.account.id || record.sessionId !== session.id) {
+    if (record.accountId !== session.account.id || record.sessionId !== session.id
+      || record.serviceKey !== session.serviceKey || record.connectionId !== connectionId) {
       throw new ForbiddenException('Presence connection does not belong to this session');
     }
     await this.writeConnection(record);
@@ -125,11 +129,16 @@ export class PresenceService {
     if (!Array.isArray(connectionIds) || connectionIds.length === 0) {
       return [];
     }
-    const records = await Promise.all(connectionIds.map(async (id) => {
+    // A revoked connection can outlive its SSE stream in Redis until the TTL.
+    const services = await Promise.all(connectionIds.map(async (id) => {
       const value = await this.redis.commandArgs(['GET', this.connectionKey(String(id))]);
-      return typeof value === 'string' ? JSON.parse(value) as ConnectionRecord : undefined;
+      if (typeof value !== 'string') return;
+      const record = JSON.parse(value) as ConnectionRecord;
+      if (record.accountId !== accountId || record.connectionId !== id) return;
+      const policy = await this.sessions.activePolicy(record.sessionId, accountId, record.serviceKey);
+      if (allowsFeature(policy, 'presence')) return record.serviceKey;
     }));
-    return [...new Set(records.filter((record): record is ConnectionRecord => Boolean(record)).map((record) => record.serviceKey))].sort();
+    return [...new Set(services.filter((key): key is string => key !== undefined))].sort();
   }
 
   private async writeConnection(record: ConnectionRecord): Promise<void> {

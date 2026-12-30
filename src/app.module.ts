@@ -18,6 +18,12 @@ import { RealtimeService } from './realtime/realtime.service';
 import { RedisService } from './realtime/redis.service';
 import { SocialController } from './social/social.controller';
 import { SocialService } from './social/social.service';
+import { PolicyService } from './policy/policy.service';
+import { ServiceControlController } from './policy/service-control.controller';
+import { ServiceControlService } from './policy/service-control.service';
+import { WebController } from './web/web.controller';
+import { WebOidcService } from './web/web-oidc.service';
+import { WebSessionService } from './web/web-session.service';
 
 @Module({
   controllers: [
@@ -26,6 +32,8 @@ import { SocialService } from './social/social.service';
     SocialController,
     MessagesController,
     ExtensionEventsController,
+    WebController,
+    ServiceControlController,
     RealtimeController,
   ],
   providers: [
@@ -42,6 +50,10 @@ import { SocialService } from './social/social.service';
     PresenceExpiryService,
     SocialService,
     MessagesService,
+    PolicyService,
+    ServiceControlService,
+    WebOidcService,
+    WebSessionService,
     ExtensionEventsService,
   ],
 })

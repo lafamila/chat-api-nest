@@ -41,12 +41,15 @@ if (cmd === 'git') {
   if(op==='info'||op==='network') process.exit(0);
   if(op==='build') {fs.readFileSync(0);if(mode==='build')process.exit(1);}
   else if(op==='run') {
-    const env={...process.env,NODE_ENV:'production',HOST:'0.0.0.0',PORT:'3044',
+    const env={NODE_ENV:'production',HOST:'0.0.0.0',PORT:'3044',
       DATABASE_URL:'postgres://chat_app:'+process.env.CHAT_TEST_PASSWORD+'@teddy-postgres:5432/teddy_chat',
       REDIS_URL:'redis://teddy-redis:6379/0',REDIS_PREFIX:'chat:prod',
       AUTH_ISSUER_URL:'https://auth.lafamila.xyz',AUTH_API_BASE_URL:'https://auth.lafamila.xyz',
-      AUTH_JWKS_URL:'http://auth-api-nest:3032/oauth/jwks',AUTH_ALLOWED_SERVICE_KEYS:'game-platform,body-lab,todo',
-      AUTH_SERVICE_KEY:'chat',AUTH_SERVICE_KEY_ID:'',AUTH_SERVICE_SECRET:'',CHAT_ALLOWED_ORIGINS:''};
+      AUTH_JWKS_URL:'http://auth-api-nest:3032/oauth/jwks',
+      AUTH_SERVICE_KEY:'chat',AUTH_SERVICE_KEY_ID:'directory-fixture',AUTH_SERVICE_SECRET:'a'.repeat(32),
+      CHAT_PUBLIC_URL:'https://chat.lafamila.xyz',CHAT_OIDC_CLIENT_ID:'chat-web',
+      CHAT_OIDC_CLIENT_SECRET:'b'.repeat(32),CHAT_WEB_ENCRYPTION_KEY:'ab12'.repeat(16),
+      CHAT_SERVICE_WEBHOOK_SECRET:'c'.repeat(32),CHAT_ALLOWED_ORIGINS:''};
     if(mode==='env')env.DATABASE_URL='postgres://chat_app:'+process.env.CHAT_TEST_PASSWORD+'@localhost:5432/teddy_chat';
     const child=spawnSync(process.execPath,[process.env.CHAT_TEST_VALIDATOR],{env,stdio:'inherit'});
     process.exit(child.status??1);

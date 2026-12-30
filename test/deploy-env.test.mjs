@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
 
 import { validateProductionEnv } from '../scripts/validate-production-env.mjs';
 
@@ -21,19 +23,31 @@ function production(overrides = {}) {
     AUTH_ISSUER_URL: 'https://auth.lafamila.xyz',
     AUTH_API_BASE_URL: 'https://auth.lafamila.xyz',
     AUTH_JWKS_URL: 'http://auth-api-nest:3032/oauth/jwks',
-    AUTH_ALLOWED_SERVICE_KEYS: 'game-platform,body-lab,todo',
     AUTH_SERVICE_KEY: 'chat', AUTH_SERVICE_KEY_ID: '', AUTH_SERVICE_SECRET: '',
     CHAT_ALLOWED_ORIGINS: '', ...overrides,
   };
+}
+
+function webProduction(overrides = {}) {
+  return production({
+    AUTH_SERVICE_KEY_ID: 'directory-fixture', AUTH_SERVICE_SECRET: 'a'.repeat(32),
+    CHAT_PUBLIC_URL: 'https://chat.lafamila.xyz', CHAT_OIDC_CLIENT_ID: 'chat-web',
+    CHAT_OIDC_CLIENT_SECRET: 'b'.repeat(32), CHAT_WEB_ENCRYPTION_KEY: 'aB12'.repeat(16),
+    CHAT_SERVICE_WEBHOOK_SECRET: 'c'.repeat(32), ...overrides,
+  });
 }
 
 function onlyError(key, invalidValue) {
   assert.deepEqual(validateProductionEnv(production({ [key]: invalidValue })), [key]);
 }
 
-test('canonical production settings work without Redis auth or optional directory credentials', () => {
+test('exchange-only deployments need neither web settings nor a bootstrap list or directory', () => {
   assert.deepEqual(validateProductionEnv(production()), []);
   assert.deepEqual(validateProductionEnv(production({ AUTH_SERVICE_KEY: '' })), []);
+  assert.deepEqual(validateProductionEnv(production({
+    CHAT_PUBLIC_URL: '', CHAT_OIDC_CLIENT_ID: '', CHAT_OIDC_CLIENT_SECRET: '',
+    CHAT_WEB_ENCRYPTION_KEY: '', CHAT_SERVICE_WEBHOOK_SECRET: '',
+  })), []);
 });
 
 test('validation is pure and preserves the issuer string exactly', () => {
@@ -140,12 +154,14 @@ test('auth transport can use trusted private Docker HTTP or HTTPS, without URL c
   }
 });
 
-test('allowed service keys must be nonempty concrete service names', () => {
-  for (const value of ['', '*', 'game-platform,*', 'service:game-platform', 'game platform',
+test('optional legacy bootstrap accepts only concrete service keys when configured', () => {
+  assert.deepEqual(validateProductionEnv(production({ AUTH_ALLOWED_SERVICE_KEYS: '' })), []);
+  for (const value of ['*', 'game-platform,*', 'service:game-platform', 'game platform',
     'GAME-PLATFORM', 'game-platform,,todo', 'game-platform,', 'sample', 'your-service']) {
     onlyError('AUTH_ALLOWED_SERVICE_KEYS', value);
   }
   assert.deepEqual(validateProductionEnv(production({ AUTH_ALLOWED_SERVICE_KEYS: 'game-platform, body-lab' })), []);
+  assert.deepEqual(validateProductionEnv(webProduction({ AUTH_ALLOWED_SERVICE_KEYS: 'afterroom,puff-rush' })), []);
 });
 
 test('optional directory credentials must be a complete non-sample pair for chat', () => {
@@ -162,6 +178,64 @@ test('optional directory credentials must be a complete non-sample pair for chat
     assert.deepEqual(validateProductionEnv(production({ ...credentials, AUTH_SERVICE_KEY: key })), ['AUTH_SERVICE_KEY']);
   }
   onlyError('AUTH_SERVICE_KEY', 'todo');
+});
+
+test('web requires the exact production origin, OIDC client, encryption, webhook and directory', () => {
+  assert.deepEqual(validateProductionEnv(webProduction()), []);
+  for (const [key, values] of Object.entries({
+    CHAT_PUBLIC_URL: ['http://localhost:3044', 'http://chat.lafamila.xyz', 'https://other.lafamila.xyz',
+      'https://chat.lafamila.xyz/', 'https://chat.lafamila.xyz:443', 'https://chat.lafamila.xyz/auth/callback',
+      'https://chat.lafamila.xyz?x=1', 'https://user@chat.lafamila.xyz', 'https://chat.lafamila.xyz#x'],
+    CHAT_OIDC_CLIENT_ID: ['chat', 'other-web'],
+    CHAT_OIDC_CLIENT_SECRET: ['<issued>', 'REPLACE_WITH_CLIENT_SECRET', 'sample'],
+    CHAT_WEB_ENCRYPTION_KEY: ['0'.repeat(63), '1'.repeat(65), 'z'.repeat(64)],
+    CHAT_SERVICE_WEBHOOK_SECRET: ['a'.repeat(31), 'REPLACE_WITH_ISSUED_WEBHOOK_SECRET'],
+    AUTH_ISSUER_URL: ['https://auth.lafamila.xyz/', 'https://auth.lafamila.xyz/tenant'],
+    AUTH_SERVICE_KEY: ['other'], AUTH_SERVICE_KEY_ID: ['<issued>'], AUTH_SERVICE_SECRET: ['changeme'],
+  })) {
+    for (const value of [undefined, '', ...values]) {
+      assert.deepEqual(validateProductionEnv(webProduction({ [key]: value })), [key]);
+    }
+  }
+});
+
+test('partial web settings cannot silently downgrade to exchange-only mode', () => {
+  const web = webProduction();
+  for (const key of ['CHAT_OIDC_CLIENT_ID', 'CHAT_OIDC_CLIENT_SECRET', 'CHAT_WEB_ENCRYPTION_KEY',
+    'CHAT_SERVICE_WEBHOOK_SECRET']) {
+    assert.ok(validateProductionEnv(production({ [key]: web[key] })).includes('CHAT_PUBLIC_URL'));
+  }
+  const errors = validateProductionEnv(production({ CHAT_PUBLIC_URL: web.CHAT_PUBLIC_URL }));
+  assert.deepEqual(new Set(errors), new Set(['CHAT_OIDC_CLIENT_ID', 'CHAT_OIDC_CLIENT_SECRET',
+    'CHAT_WEB_ENCRYPTION_KEY', 'CHAT_SERVICE_WEBHOOK_SECRET', 'AUTH_SERVICE_KEY_ID', 'AUTH_SERVICE_SECRET']));
+});
+
+test('production template and approval request match the same web deployment', () => {
+  const sample = parseEnv(readFileSync(new URL('../deploy/chat.env.example', import.meta.url), 'utf8'));
+  const request = JSON.parse(readFileSync(new URL('../deploy/chat-onboarding.json', import.meta.url), 'utf8'));
+  assert.equal(sample.AUTH_ALLOWED_SERVICE_KEYS, undefined);
+  assert.equal(sample.CHAT_ALLOWED_ORIGINS, '');
+  const fixture = webProduction();
+  const missing = ['DATABASE_URL', 'AUTH_SERVICE_KEY_ID', 'AUTH_SERVICE_SECRET',
+    'CHAT_OIDC_CLIENT_SECRET', 'CHAT_WEB_ENCRYPTION_KEY', 'CHAT_SERVICE_WEBHOOK_SECRET'];
+  assert.deepEqual(new Set(validateProductionEnv(sample)), new Set(missing));
+  for (const key of missing) sample[key] = fixture[key];
+  assert.deepEqual(validateProductionEnv(sample), []);
+  assert.equal(request.serviceKey, 'chat');
+  assert.equal(request.category, 'communication');
+  assert.deepEqual(request.permissions, []);
+  assert.equal(request.requestSecret, undefined);
+  assert.deepEqual(request.oidcClients, [{
+    clientId: sample.CHAT_OIDC_CLIENT_ID, clientType: 'confidential', requirePkce: true,
+    requireSuperadminOtp: true, redirectUris: [sample.CHAT_PUBLIC_URL + '/auth/callback'],
+    postLogoutRedirectUris: [sample.CHAT_PUBLIC_URL + '/login'],
+    allowedScopes: ['openid', 'profile', 'email', 'service.permission'],
+  }]);
+  assert.deepEqual(request.serviceCredentials, [{ name: 'chat-directory', scopes: ['account.search', 'service.read'] }]);
+  assert.deepEqual(request.permissionWebhook, {
+    url: sample.CHAT_PUBLIC_URL + '/api/webhooks/services', signingSecretSource: 'generated',
+    eventTypes: ['service.created', 'service.updated', 'service.disabled', 'service.archived'],
+  });
 });
 
 test('native-only origins can be empty; browser origins are exact HTTPS origins', () => {
@@ -221,6 +295,16 @@ test('CLI fails with only key names, even for credential-bearing and malformed i
   assert.equal(result.status, 1);
   assert.equal(result.stdout, '');
   assert.equal(result.stderr, 'DATABASE_URL\nAUTH_API_BASE_URL\n');
+});
+
+test('CLI reports web errors without printing secret material', () => {
+  const result = spawnSync(process.execPath, [validatorPath], {
+    env: webProduction({ CHAT_WEB_ENCRYPTION_KEY: 'DO_NOT_PRINT', CHAT_SERVICE_WEBHOOK_SECRET: 'PRIVATE' }),
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.deepEqual(result.stderr.trim().split('\n').sort(), ['CHAT_SERVICE_WEBHOOK_SECRET', 'CHAT_WEB_ENCRYPTION_KEY']);
 });
 
 test('importing the validator does not run the CLI or inspect the current environment', () => {

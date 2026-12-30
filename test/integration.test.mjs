@@ -292,13 +292,58 @@ test('chat API security, social, messaging, presence and realtime integration', 
       body: { messageId: newest.id },
     });
     assert.equal(read.status, 201);
+    assert.equal(read.body.sequence, newest.sequence);
     const conversations = await request('/api/conversations', { token: bobGame.token });
-    assert.equal(conversations.body.conversations.find((item) => item.peer.id === alice.accountId).unreadCount, 0);
+    const readerView = conversations.body.conversations.find((item) => item.peer.id === alice.accountId);
+    assert.equal(readerView.unreadCount, 0);
+    assert.equal(readerView.peerRead, undefined);
     const marker = await pg.query(
       'SELECT last_read_sequence::text FROM conversation_reads WHERE reader_account_id = $1 AND peer_account_id = $2',
       [bob.accountId, alice.accountId],
     );
     assert.equal(marker.rows[0].last_read_sequence, newest.sequence);
+
+    const expected = { messageId: newest.id, sequence: newest.sequence };
+    const firstPage = await request('/api/messages/' + bob.accountId + '?limit=1', { token: aliceGame.token });
+    assert.deepEqual(firstPage.body.peerRead, expected);
+    const older = await request('/api/messages/' + bob.accountId + '?cursor=' + encodeURIComponent(firstPage.body.nextCursor),
+      { token: aliceGame.token });
+    assert.equal(older.body.messages.some(message => message.id === newest.id), false);
+    assert.deepEqual(older.body.peerRead, expected);
+    assert.equal((await request('/api/messages/' + alice.accountId, { token: charlieGame.token })).status, 403);
+
+    const aliceEvents = await openEvents(baseUrl, aliceGame.token);
+    try {
+      await aliceEvents.waitFor('ready');
+      const replay = await request('/api/conversations/' + alice.accountId + '/read', {
+        token: bobTodo.token, method: 'POST', body: { messageId: first.body.id },
+      });
+      assert.deepEqual(replay.body, read.body);
+      const receipt = await aliceEvents.waitFor('conversation.read');
+      assert.deepEqual(receipt.data, read.body);
+    } finally {
+      aliceEvents.abort();
+      await aliceEvents.waitDone();
+    }
+
+    const otherRequest = await request('/api/friend-requests', {
+      token: aliceGame.token, method: 'POST', body: { accountId: charlie.accountId },
+    });
+    assert.equal((await request('/api/friend-requests/' + otherRequest.body.id + '/accept', {
+      token: charlieGame.token, method: 'POST',
+    })).status, 201);
+    const empty = await request('/api/messages/' + charlie.accountId, { token: aliceGame.token });
+    assert.deepEqual(empty.body, { messages: [], nextCursor: null });
+    const snapshot = await request('/api/conversations', { token: aliceGame.token });
+    const find = id => snapshot.body.conversations.find(item => item.peer.id === id);
+    assert.deepEqual(find(bob.accountId).peerRead, expected);
+    assert.equal(find(charlie.accountId).peerRead, undefined);
+    assert.equal((await request('/api/conversations/' + alice.accountId + '/read', {
+      token: charlieGame.token, method: 'POST', body: { messageId: newest.id },
+    })).status, 404);
+    assert.equal((await request('/api/friends/' + charlie.accountId, {
+      token: aliceGame.token, method: 'DELETE',
+    })).status, 204);
   });
 
   await t.test('service-scoped extensions, aggregate logout and invisible privacy', async () => {
@@ -380,6 +425,9 @@ test('chat API security, social, messaging, presence and realtime integration', 
       body: { recipientAccountId: alice.accountId, clientMessageId: 'blocked-message', body: 'no' },
     })).status, 403);
     assert.deepEqual((await request('/api/friends', { token: aliceGame.token })).body.friends, []);
+    assert.deepEqual((await request('/api/conversations', { token: aliceGame.token })).body.conversations, []);
+    assert.equal((await request('/api/messages/' + bob.accountId, { token: aliceGame.token })).status, 403);
+    assert.equal((await request('/api/messages/' + alice.accountId, { token: bobTodo.token })).status, 403);
   });
 
   await t.test('presence reaper publishes offline after a crashed connection TTL', async () => {

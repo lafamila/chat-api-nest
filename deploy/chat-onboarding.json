@@ -1,0 +1,28 @@
+{
+  "serviceKey": "chat",
+  "category": "communication",
+  "name": "Shared Chat",
+  "description": "Cross-service friends, direct messages and presence",
+  "requesterName": "Replaced by the OhAuth service request form",
+  "requesterEmail": "replaced-by-service@example.com",
+  "permissions": [],
+  "oidcClients": [
+    {
+      "clientId": "chat-web",
+      "clientType": "confidential",
+      "requirePkce": true,
+      "requireSuperadminOtp": true,
+      "redirectUris": ["https://chat.lafamila.xyz/auth/callback"],
+      "postLogoutRedirectUris": ["https://chat.lafamila.xyz/login"],
+      "allowedScopes": ["openid", "profile", "email", "service.permission"]
+    }
+  ],
+  "serviceCredentials": [
+    { "name": "chat-directory", "scopes": ["account.search", "service.read"] }
+  ],
+  "permissionWebhook": {
+    "url": "https://chat.lafamila.xyz/api/webhooks/services",
+    "signingSecretSource": "generated",
+    "eventTypes": ["service.created", "service.updated", "service.disabled", "service.archived"]
+  }
+}

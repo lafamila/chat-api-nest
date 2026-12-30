@@ -2,6 +2,7 @@ import { BadRequestException, Body, Controller, Get, Patch, Post, ServiceUnavail
 import { Observable } from 'rxjs';
 import { ChatSession } from '../auth/auth.types';
 import { SessionGuard } from '../auth/session.guard';
+import { RequireChatFeature } from '../common/chat-feature';
 import { CurrentSession } from '../common/current-session';
 import { requiredString } from '../common/input';
 import { RateLimitGuard } from '../common/rate-limit.guard';
@@ -9,6 +10,7 @@ import { PresencePreference, PresenceService } from './presence.service';
 import { RealtimeService } from './realtime.service';
 
 @UseGuards(SessionGuard, RateLimitGuard)
+@RequireChatFeature('presence')
 @Controller()
 export class RealtimeController {
   constructor(
@@ -17,6 +19,7 @@ export class RealtimeController {
   ) {}
 
   @Sse('events')
+  @RequireChatFeature('enabled')
   events(@CurrentSession() session: ChatSession): Observable<unknown> {
     if (!this.realtime.isReady()) {
       throw new ServiceUnavailableException('Realtime subscriber is reconnecting');

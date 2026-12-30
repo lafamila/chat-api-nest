@@ -1,5 +1,7 @@
 # Client Integration
 
+Use this module from the repository, or include its shared SSE parser at `../public/chat/events.mjs` when packaging it separately.
+
 `chat-client.mjs` works with browser/Node `fetch`. A service's backend exchanges its server-held auth access token at chat; the client receives only the returned opaque chat token. This module does not replace the service's existing login flow.
 
 ```js

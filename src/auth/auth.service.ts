@@ -1,6 +1,6 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { createRemoteJWKSet, jwtVerify, JWTVerifyGetKey } from 'jose';
-import { env, intEnv, listEnv } from '../config/env';
+import { env, intEnv } from '../config/env';
 import { LOCAL_LOGIN_ID_CLAIM, SERVICE_CLAIM, SourceIdentity } from './auth.types';
 
 @Injectable()
@@ -10,14 +10,10 @@ export class AuthService {
 
   async verifyAccessToken(token: string): Promise<SourceIdentity> {
     try {
-      const allowedKeys = listEnv('AUTH_ALLOWED_SERVICE_KEYS');
-      if (allowedKeys.length === 0) {
-        throw new Error('AUTH_ALLOWED_SERVICE_KEYS must not be empty');
-      }
       const result = await jwtVerify(token, await this.getJwks(), {
         algorithms: ['RS256'],
         issuer: env('AUTH_ISSUER_URL', 'http://localhost:3032'),
-        audience: allowedKeys.map((key) => `service:${key}`),
+        requiredClaims: ['aud', 'sub', 'exp'],
       });
       const claims = result.payload as Record<string, unknown>;
       const service = claims[SERVICE_CLAIM];
@@ -27,10 +23,11 @@ export class AuthService {
       const serviceClaim = service as Record<string, unknown>;
       const serviceKey = this.requiredClaim(serviceClaim.key, 'service key');
       const permission = this.requiredClaim(serviceClaim.permission, 'service permission');
-      if (!allowedKeys.includes(serviceKey) || !this.audienceMatches(result.payload.aud, serviceKey)) {
+      // The browser's own service is never an external exchange source.
+      if (serviceKey === 'chat' || serviceKey !== serviceClaim.key || !this.audienceMatches(result.payload.aud, serviceKey)) {
         throw new Error('Token audience and service claim do not match');
       }
-      if (!result.payload.sub || !result.payload.exp) {
+      if (typeof result.payload.sub !== 'string' || !result.payload.sub.trim() || !result.payload.exp) {
         throw new Error('Token is missing subject or expiry');
       }
       return {
@@ -48,7 +45,9 @@ export class AuthService {
 
   private audienceMatches(audience: string | string[] | undefined, serviceKey: string): boolean {
     const expected = `service:${serviceKey}`;
-    return typeof audience === 'string' ? audience === expected : Array.isArray(audience) && audience.includes(expected);
+    return typeof audience === 'string' ? audience === expected
+      : Array.isArray(audience) && audience.includes(expected)
+        && audience.every(value => typeof value === 'string' && (!value.startsWith('service:') || value === expected));
   }
 
   private requiredClaim(value: unknown, name: string): string {

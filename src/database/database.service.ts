@@ -1,6 +1,7 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { env } from '../config/env';
+import { migrateChatWeb } from './chat-web-schema';
 
 export interface Queryable {
   query<T extends QueryResultRow = QueryResultRow>(sql: string, params?: unknown[]): Promise<QueryResult<T>>;
@@ -155,5 +156,6 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy, Queryable
       )
     `);
     await this.query('ALTER TABLE conversation_reads ADD COLUMN IF NOT EXISTS last_read_sequence bigint NOT NULL DEFAULT 0');
+    await migrateChatWeb(this);
   }
 }

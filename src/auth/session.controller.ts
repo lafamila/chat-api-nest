@@ -1,5 +1,6 @@
 import { Controller, Delete, HttpCode, HttpStatus, Post, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
+import { RequireChatFeature } from '../common/chat-feature';
 import { CurrentSession } from '../common/current-session';
 import { ExchangeRateLimitGuard, RateLimitGuard } from '../common/rate-limit.guard';
 import { RealtimeService } from '../realtime/realtime.service';
@@ -31,6 +32,7 @@ export class SessionController {
   }
 
   @UseGuards(SessionGuard, RateLimitGuard)
+  @RequireChatFeature('enabled')
   @Delete('current')
   @HttpCode(HttpStatus.NO_CONTENT)
   async revoke(@CurrentSession() session: ChatSession): Promise<void> {
@@ -40,8 +42,8 @@ export class SessionController {
   }
 
   private bearer(header: string | undefined): string {
-    const [scheme, token, extra] = (header ?? '').split(' ');
-    if (scheme?.toLowerCase() !== 'bearer' || !token || extra) {
+    const token = /^Bearer ([^\s,]+)$/i.exec(header ?? '')?.[1];
+    if (!token) {
       throw new UnauthorizedException('A bearer auth access token is required');
     }
     return token;

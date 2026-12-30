@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { DatabaseService } from '../database/database.service';
 import { RealtimeService } from '../realtime/realtime.service';
 import { SocialService } from '../social/social.service';
@@ -16,6 +16,35 @@ interface MessageRow {
 interface CursorValue {
   sequence: string;
 }
+
+interface PeerReadRow {
+  peer_read: { messageId: string; sequence: string } | null;
+}
+
+// Read the reverse-direction marker in the same authorized snapshot as the
+// conversation. The referenced message must also belong to this exact pair.
+const peerSnapshot = `
+  WITH friends AS (
+    SELECT CASE WHEN account_low = $1 THEN account_high ELSE account_low END AS peer_account_id
+    FROM friendships
+    WHERE account_low = $1 OR account_high = $1
+  ), peers AS (
+    SELECT f.peer_account_id,
+           CASE WHEN seen.id IS NOT NULL THEN
+             json_build_object('messageId', seen.id, 'sequence', seen.sequence::text)
+           END AS peer_read
+    FROM friends f
+    LEFT JOIN conversation_reads marker
+      ON marker.reader_account_id = f.peer_account_id AND marker.peer_account_id = $1
+    LEFT JOIN direct_messages seen
+      ON seen.id = marker.last_read_message_id
+     AND seen.sender_account_id = $1 AND seen.recipient_account_id = f.peer_account_id
+    WHERE NOT EXISTS (
+      SELECT 1 FROM account_blocks b
+      WHERE (b.blocker_account_id = $1 AND b.blocked_account_id = f.peer_account_id)
+         OR (b.blocker_account_id = f.peer_account_id AND b.blocked_account_id = $1)
+    )
+  )`;
 
 @Injectable()
 export class MessagesService {
@@ -56,22 +85,30 @@ export class MessagesService {
   }
 
   async history(accountId: string, peerId: string, limit: number, cursor?: string) {
-    await this.social.assertFriends(accountId, peerId);
     const decoded = cursor ? this.decodeCursor(cursor) : undefined;
-    const result = await this.db.query<MessageRow>(
-      `SELECT * FROM direct_messages
-       WHERE ((sender_account_id = $1 AND recipient_account_id = $2)
-           OR (sender_account_id = $2 AND recipient_account_id = $1))
-         AND ($3::bigint IS NULL OR sequence < $3::bigint)
-       ORDER BY sequence DESC
-       LIMIT $4`,
+    const result = await this.db.query<PeerReadRow & (MessageRow | { id: null })>(
+      `${peerSnapshot}
+       SELECT page.*, p.peer_read
+       FROM peers p
+       LEFT JOIN LATERAL (
+         SELECT m.* FROM direct_messages m
+         WHERE ((m.sender_account_id = $1 AND m.recipient_account_id = p.peer_account_id)
+             OR (m.sender_account_id = p.peer_account_id AND m.recipient_account_id = $1))
+           AND ($3::bigint IS NULL OR m.sequence < $3::bigint)
+         ORDER BY m.sequence DESC LIMIT $4
+       ) page ON true
+       WHERE p.peer_account_id = $2
+       ORDER BY page.sequence DESC`,
       [accountId, peerId, decoded?.sequence ?? null, limit + 1],
     );
+    const peer = result.rows[0];
+    if (!peer) throw new ForbiddenException('Accepted nonblocked friendship is required');
     const hasMore = result.rows.length > limit;
-    const rows = result.rows.slice(0, limit);
+    const rows = result.rows.slice(0, limit).filter(row => row.id !== null);
     const last = rows.at(-1);
     return {
       messages: rows.map((row) => this.mapMessage(row)),
+      ...(peer.peer_read && { peerRead: peer.peer_read }),
       nextCursor: hasMore && last ? this.encodeCursor(last) : null,
     };
   }
@@ -106,8 +143,11 @@ export class MessagesService {
       }
     }
     const read = updated ?? await this.db.one<{ read_at: Date | string; last_read_sequence: string; last_read_message_id: string }>(
-      `SELECT read_at, last_read_sequence, last_read_message_id FROM conversation_reads
-       WHERE reader_account_id = $1 AND peer_account_id = $2`,
+      `SELECT r.read_at, m.sequence AS last_read_sequence, m.id AS last_read_message_id
+       FROM conversation_reads r
+       JOIN direct_messages m ON m.id = r.last_read_message_id
+        AND m.recipient_account_id = r.reader_account_id AND m.sender_account_id = r.peer_account_id
+       WHERE r.reader_account_id = $1 AND r.peer_account_id = $2`,
       [readerId, peerId],
     );
     if (!read) {
@@ -117,6 +157,7 @@ export class MessagesService {
       accountId: readerId,
       peerAccountId: peerId,
       messageId: read.last_read_message_id,
+      sequence: read.last_read_sequence,
       readAt: new Date(read.read_at).toISOString(),
     };
     await this.realtime.publishToAccounts([peerId], 'conversation.read', payload, {
@@ -126,7 +167,7 @@ export class MessagesService {
   }
 
   async conversations(accountId: string) {
-    const result = await this.db.query<{
+    const result = await this.db.query<PeerReadRow & {
       peer_account_id: string;
       login_id: string | null;
       name: string;
@@ -139,17 +180,8 @@ export class MessagesService {
       created_at: Date | string | null;
       unread_count: string;
     }>(
-      `WITH peers AS (
-         SELECT CASE WHEN account_low = $1 THEN account_high ELSE account_low END AS peer_account_id
-         FROM friendships f
-         WHERE (account_low = $1 OR account_high = $1)
-           AND NOT EXISTS (
-             SELECT 1 FROM account_blocks b
-             WHERE (b.blocker_account_id = $1 AND b.blocked_account_id = CASE WHEN f.account_low = $1 THEN f.account_high ELSE f.account_low END)
-                OR (b.blocked_account_id = $1 AND b.blocker_account_id = CASE WHEN f.account_low = $1 THEN f.account_high ELSE f.account_low END)
-           )
-       )
-       SELECT p.peer_account_id, a.login_id, a.name,
+      `${peerSnapshot}
+       SELECT p.peer_account_id, p.peer_read, a.login_id, a.name,
               latest.id AS message_id, latest.sequence::text AS message_sequence,
               latest.sender_account_id, latest.recipient_account_id,
               latest.client_message_id, latest.body, latest.created_at,
@@ -175,6 +207,7 @@ export class MessagesService {
     );
     return result.rows.map((row) => ({
       peer: { id: row.peer_account_id, loginId: row.login_id, name: row.name },
+      ...(row.peer_read && { peerRead: row.peer_read }),
       latestMessage: row.message_id ? this.mapMessage({
         id: row.message_id,
         sequence: row.message_sequence!,

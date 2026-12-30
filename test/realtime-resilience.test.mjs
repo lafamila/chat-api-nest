@@ -3,6 +3,7 @@ import test from 'node:test';
 import { Subject } from 'rxjs';
 
 import { MessagesService } from '../dist/messages/messages.service.js';
+import { builtinPolicy } from '../dist/policy/policy.service.js';
 import { PresenceExpiryService } from '../dist/realtime/presence-expiry.service.js';
 import { RealtimeService } from '../dist/realtime/realtime.service.js';
 import { RedisService } from '../dist/realtime/redis.service.js';
@@ -13,6 +14,7 @@ const session = {
   serviceKey: 'game-platform',
   expiresAt: Date.now() + 60_000,
 };
+const activeSession = { activePolicy: async () => builtinPolicy };
 
 class FakeRedis {
   interruptionsSubject = new Subject();
@@ -81,7 +83,7 @@ function subscribe(service) {
 test('subscriber interruption closes local SSE and ready exposes the Redis epoch', async () => {
   const redis = new FakeRedis();
   const presence = new FakePresence();
-  const service = new RealtimeService(redis, presence, new FakeDb(), { isActive: async () => true });
+  const service = new RealtimeService(redis, presence, new FakeDb(), activeSession);
   const stream = subscribe(service);
   await waitFor(() => stream.events.some((event) => event.type === 'ready'));
   const ready = stream.events.find((event) => event.type === 'ready');
@@ -97,8 +99,13 @@ test('a missed revocation discovered by heartbeat closes the stream', async () =
   const redis = new FakeRedis();
   const presence = new FakePresence();
   presence.heartbeatImpl = async () => { throw new Error('presence missing'); };
-  const service = new RealtimeService(redis, presence, new FakeDb(), { isActive: async () => false });
+  let active = true;
+  const service = new RealtimeService(redis, presence, new FakeDb(), {
+    activePolicy: async () => active ? builtinPolicy : null,
+  });
   const stream = subscribe(service);
+  await waitFor(() => stream.events.some(event => event.type === 'ready'));
+  active = false;
   await stream.completed;
   assert.equal(presence.connectCalls, 1);
   assert.equal(presence.disconnectCalls, 1);
@@ -107,23 +114,30 @@ test('a missed revocation discovered by heartbeat closes the stream', async () =
 test('an interruption before subscription cannot leave a stale ready stream', async () => {
   const redis = new FakeRedis();
   const presence = new FakePresence();
-  const service = new RealtimeService(redis, presence, new FakeDb(), { isActive: async () => true });
+  const service = new RealtimeService(redis, presence, new FakeDb(), activeSession);
   redis.interrupt();
   const stream = subscribe(service);
   await stream.completed;
   await sleep(0);
   assert.equal(stream.events.some(event => event.type === 'ready'), false);
   assert.equal(service.accountStreams.size, 0);
-  assert.equal(presence.disconnectCalls, 1);
+  assert.equal(presence.connectCalls, 0);
+  assert.equal(presence.disconnectCalls, 0);
 });
 
 test('database failure during session revalidation closes SSE without an unhandled rejection', async () => {
   const redis = new FakeRedis();
   const presence = new FakePresence();
+  let available = true;
   const service = new RealtimeService(redis, presence, new FakeDb(), {
-    isActive: async () => { throw new Error('database unavailable'); },
+    activePolicy: async () => {
+      if (!available) throw new Error('database unavailable');
+      return builtinPolicy;
+    },
   });
   const stream = subscribe(service);
+  await waitFor(() => stream.events.some(event => event.type === 'ready'));
+  available = false;
   await stream.completed;
   assert.equal(presence.heartbeatCalls, 0);
   assert.equal(presence.disconnectCalls, 1);
@@ -134,7 +148,7 @@ test('heartbeat catches missed revocation even while the Redis presence record s
   const redis = new FakeRedis();
   const presence = new FakePresence();
   let active = true;
-  const service = new RealtimeService(redis, presence, new FakeDb(), { isActive: async () => active });
+  const service = new RealtimeService(redis, presence, new FakeDb(), { activePolicy: async () => active ? builtinPolicy : null });
   const stream = subscribe(service);
   await waitFor(() => presence.heartbeatCalls > 0);
   active = false;
@@ -147,7 +161,7 @@ test('initial presence publication failure is reported through the stream', asyn
   const presence = new FakePresence();
   const service = new RealtimeService(new FakeRedis(), presence, {
     query: async () => { throw new Error('presence database unavailable'); },
-  }, { isActive: async () => true });
+  }, activeSession);
   const stream = subscribe(service);
   await assert.rejects(stream.completed, /presence database unavailable/);
   assert.equal(service.accountStreams.size, 0);
@@ -170,7 +184,7 @@ test('a heartbeat completing after teardown publishes the final offline state', 
   presence.heartbeatImpl = () => new Promise(resolve => {
     finishHeartbeat = () => { online = true; resolve(); };
   });
-  const service = new RealtimeService(redis, presence, new FakeDb(), { isActive: async () => true });
+  const service = new RealtimeService(redis, presence, new FakeDb(), activeSession);
   const views = [];
   service.publishPresence = async () => { views.push(online ? 'online' : 'offline'); };
   const stream = subscribe(service);
@@ -190,7 +204,7 @@ test('heartbeats never overlap and recreate missing presence for an active sessi
   const presence = new FakePresence();
   let rejectHeartbeat;
   presence.heartbeatImpl = () => new Promise((_resolve, reject) => { rejectHeartbeat = reject; });
-  const service = new RealtimeService(redis, presence, new FakeDb(), { isActive: async () => true });
+  const service = new RealtimeService(redis, presence, new FakeDb(), activeSession);
   const stream = subscribe(service);
   await waitFor(() => presence.heartbeatCalls === 1);
   await sleep(35);

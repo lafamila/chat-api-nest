@@ -7,6 +7,7 @@ import { AuthService } from '../dist/auth/auth.service.js';
 import { AuthDirectoryService } from '../dist/auth/auth-directory.service.js';
 import { SessionService } from '../dist/auth/session.service.js';
 import { DatabaseService } from '../dist/database/database.service.js';
+import { PolicyService } from '../dist/policy/policy.service.js';
 import { SocialService } from '../dist/social/social.service.js';
 import { MessagesService } from '../dist/messages/messages.service.js';
 
@@ -62,7 +63,7 @@ test('social identity cache and forward migration on isolated PostgreSQL', {
     await db.query('ALTER TABLE chat_accounts ALTER COLUMN login_id SET NOT NULL');
     await db.query(`INSERT INTO chat_accounts (account_id, login_id, name) VALUES
       ('legacy-empty', '', 'Legacy Social'), ('legacy-local', 'real-local-id', 'Legacy Local')`);
-    const priorSession = await new SessionService(db).exchange({
+    const priorSession = await new SessionService(db, new PolicyService(db)).exchange({
       accountId: 'legacy-local', loginId: 'real-local-id', name: 'Legacy Local',
       serviceKey: 'game-platform', expiresAt: Date.now() + 60_000,
     });
@@ -90,10 +91,11 @@ test('social identity cache and forward migration on isolated PostgreSQL', {
         assert.deepEqual((await db.query(`SELECT * FROM ${table} ORDER BY 1`)).rows, before[table]);
       }
     }
-    assert.equal((await new SessionService(db).requireToken(priorSession.token)).account.loginId, 'real-local-id');
+    const restored = new SessionService(db, new PolicyService(db));
+    assert.equal((await restored.requireToken(priorSession.token)).account.loginId, 'real-local-id');
   });
 
-  const sessions = new SessionService(db);
+  const sessions = new SessionService(db, new PolicyService(db));
   const auth = new AuthService();
   const { privateKey, publicKey } = await generateKeyPair('RS256');
   auth.jwks = createLocalJWKSet({ keys: [await exportJWK(publicKey)] });

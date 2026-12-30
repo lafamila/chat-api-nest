@@ -1,12 +1,14 @@
 import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { ChatSession } from '../auth/auth.types';
 import { SessionGuard } from '../auth/session.guard';
+import { RequireChatFeature } from '../common/chat-feature';
 import { CurrentSession } from '../common/current-session';
 import { optionalString, pageLimit, requiredString } from '../common/input';
 import { RateLimitGuard } from '../common/rate-limit.guard';
 import { MessagesService } from './messages.service';
 
 @UseGuards(SessionGuard, RateLimitGuard)
+@RequireChatFeature('messages')
 @Controller()
 export class MessagesController {
   constructor(private readonly messages: MessagesService) {}

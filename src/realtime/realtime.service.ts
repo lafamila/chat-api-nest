@@ -1,8 +1,9 @@
 import { Injectable, Logger, MessageEvent, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { filter, interval, map, merge, Observable, Subject, takeUntil, timer } from 'rxjs';
+import { concatMap, filter, merge, Observable, Subject, takeUntil, timer } from 'rxjs';
 import { ChatSession } from '../auth/auth.types';
 import { SessionService } from '../auth/session.service';
+import { allowsFeature, ChatFeature } from '../common/chat-feature';
 import { DatabaseService } from '../database/database.service';
 import { PresenceService } from './presence.service';
 import { RedisService } from './redis.service';
@@ -22,6 +23,19 @@ export type RealtimeAudiencePolicy =
   | { kind: 'relationship'; actorAccountId: string }
   | { kind: 'relationshipPresence'; actorAccountId: string }
   | { kind: 'visibleSameService'; actorAccountId: string; serviceKey: string };
+
+const eventRules = new Map<string, { feature: ChatFeature; audience?: RealtimeAudiencePolicy['kind'] }>([
+  ['friend-request.created', { feature: 'friends', audience: 'notBlocked' }],
+  ['friend-request.accepted', { feature: 'friends', audience: 'relationship' }],
+  ['friend-request.rejected', { feature: 'friends', audience: 'notBlocked' }],
+  ['friend-request.cancelled', { feature: 'friends', audience: 'notBlocked' }],
+  ['friend.removed', { feature: 'friends' }],
+  ['relationship.blocked', { feature: 'friends' }],
+  ['message.created', { feature: 'messages', audience: 'relationship' }],
+  ['conversation.read', { feature: 'messages', audience: 'relationship' }],
+  ['presence.changed', { feature: 'presence', audience: 'relationshipPresence' }],
+  ['extension.event', { feature: 'extensions', audience: 'visibleSameService' }],
+]);
 
 @Injectable()
 export class RealtimeService implements OnModuleInit, OnModuleDestroy {
@@ -53,9 +67,10 @@ export class RealtimeService implements OnModuleInit, OnModuleDestroy {
     return new Observable<MessageEvent>((subscriber) => {
       const connectionId = randomUUID();
       let disposed = false;
-      let connected = false;
+      let ready = false;
+      let visibleConnection = false;
       let heartbeatInFlight = false;
-      const heartbeatFailure = new Subject<void>();
+      const invalidated = new Subject<void>();
       const epoch = this.redis.realtimeEpoch();
       const accountStream = this.retainAccountStream(session.account.id);
       const serviceStream = this.retainServiceStream(session.account.id, session.serviceKey);
@@ -63,53 +78,88 @@ export class RealtimeService implements OnModuleInit, OnModuleDestroy {
       const close = merge(
         timer(Math.max(0, session.expiresAt - Date.now())),
         sessionClosure.observable,
-        heartbeatFailure,
+        invalidated,
         this.redis.interruptions().pipe(filter((generation) => generation > epoch.disconnected)),
       );
-      void this.presence.connect(session, connectionId).then(() => {
-        if (disposed) {
-          return this.presence.disconnect(session.account.id, connectionId);
+      const currentPolicy = async () => {
+        try {
+          const policy = await this.sessions.activePolicy(session.id, session.account.id, session.serviceKey);
+          if (policy?.enabled && session.expiresAt > Date.now()) return policy;
+        } catch (error) {
+          this.logger.warn(`Realtime session validation failed: ${String(error)}`);
         }
-        connected = true;
-        subscriber.next(this.event('ready', {
-          connectionId,
-          heartbeatIntervalSeconds: this.presence.heartbeatSeconds(),
-          expiresAt: new Date(session.expiresAt).toISOString(),
-          realtimeEpoch: this.redis.realtimeEpoch(),
-        }));
-        return this.publishPresence(session.account.id);
-      }).catch((error) => subscriber.error(error));
-
-      const refreshTimer = setInterval(() => {
-        if (heartbeatInFlight || disposed || !connected) {
-          return;
-        }
+        invalidated.next();
+        return null;
+      };
+      const disconnect = async () => {
+        await this.presence.disconnect(session.account.id, connectionId);
+        await this.publishPresence(session.account.id);
+      };
+      const refresh = async () => {
+        if (heartbeatInFlight || disposed) return;
         heartbeatInFlight = true;
-        void this.refreshOrClose(session, connectionId)
-          .then((healthy) => {
-            if (disposed) {
-              return this.presence.disconnect(session.account.id, connectionId)
-                .then(() => this.publishPresence(session.account.id))
-                .catch((error) => this.logger.warn(`Late heartbeat cleanup failed: ${String(error)}`));
+        try {
+          const policy = await currentPolicy();
+          if (!policy || disposed) return;
+          const track = allowsFeature(policy, 'presence');
+          const changed = track !== visibleConnection;
+          let reconnect = false;
+          if (track && visibleConnection) {
+            try {
+              await this.presence.heartbeat(session, connectionId);
+            } catch {
+              reconnect = true;
             }
-            if (!healthy) heartbeatFailure.next();
-          })
-          .finally(() => {
-            heartbeatInFlight = false;
-          });
-      }, this.presence.heartbeatSeconds() * 1000);
-      refreshTimer.unref?.();
+          }
+          if (track && (changed || reconnect) && !disposed) {
+            await this.presence.connect(session, connectionId);
+          }
+          if (disposed) {
+            // A late heartbeat may have recreated the record after teardown.
+            if (track) await disconnect();
+            return;
+          }
+          visibleConnection = track;
+          if (changed && !track) await disconnect();
+          if (!ready || changed) {
+            ready = true;
+            subscriber.next(this.event('ready', {
+              ...(track ? { connectionId, heartbeatIntervalSeconds: this.presence.heartbeatSeconds() } : {}),
+              expiresAt: new Date(session.expiresAt).toISOString(),
+              realtimeEpoch: this.redis.realtimeEpoch(),
+            }));
+          } else {
+            subscriber.next(this.event('heartbeat', { at: new Date().toISOString() }));
+          }
+          if (track && (changed || reconnect)) await this.publishPresence(session.account.id);
+        } catch (error) {
+          subscriber.error(error);
+        } finally {
+          heartbeatInFlight = false;
+        }
+      };
 
-      const keepalive = interval(this.presence.heartbeatSeconds() * 1000).pipe(
-        map(() => this.event('heartbeat', { at: new Date().toISOString() })),
-      );
-      const subscription = merge(accountStream.observable, serviceStream.observable, keepalive)
-        .pipe(takeUntil(close))
+      // Redis fans out to accounts, but each of their services may have a
+      // different policy. Recheck at delivery even if a close notice was lost.
+      const subscription = merge(accountStream.observable, serviceStream.observable)
+        .pipe(
+          filter(() => ready),
+          concatMap(async event => {
+            const feature = eventRules.get(event.type ?? '')?.feature;
+            return feature && allowsFeature(await currentPolicy(), feature) ? event : null;
+          }),
+          filter(event => event !== null),
+          takeUntil(close),
+        )
         .subscribe(subscriber);
+      const refreshTimer = setInterval(refresh, this.presence.heartbeatSeconds() * 1000);
+      refreshTimer.unref?.();
 
       // A controller readiness check can precede the actual SSE subscription.
       if (!this.redis.isSubscriberReady() || this.redis.realtimeEpoch().disconnected !== epoch.disconnected) {
-        heartbeatFailure.next();
+        invalidated.next();
+      } else {
+        void refresh();
       }
 
       return () => {
@@ -122,10 +172,9 @@ export class RealtimeService implements OnModuleInit, OnModuleDestroy {
         accountStream.release();
         serviceStream.release();
         sessionClosure.release();
-        heartbeatFailure.complete();
-        if (connected) {
-          void this.presence.disconnect(session.account.id, connectionId)
-            .then(() => this.publishPresence(session.account.id))
+        invalidated.complete();
+        if (visibleConnection) {
+          void disconnect()
             .catch((error) => {
               this.logger.warn(`Presence teardown skipped: ${error instanceof Error ? error.message : String(error)}`);
             });
@@ -207,24 +256,6 @@ export class RealtimeService implements OnModuleInit, OnModuleDestroy {
     return result.rows.map((row) => row.account_id);
   }
 
-  private async refreshOrClose(session: ChatSession, connectionId: string): Promise<boolean> {
-    try {
-      if (!await this.sessions.isActive(session.id, session.account.id)) {
-        return false;
-      }
-      try {
-        await this.presence.heartbeat(session, connectionId);
-      } catch {
-        await this.presence.connect(session, connectionId);
-        await this.publishPresence(session.account.id);
-      }
-      return true;
-    } catch (error) {
-      this.logger.warn(`Presence/session validation failed: ${error instanceof Error ? error.message : String(error)}`);
-      return false;
-    }
-  }
-
   private receive(payload: string): void {
     let envelope: RealtimeEnvelope;
     try {
@@ -238,22 +269,29 @@ export class RealtimeService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async dispatch(envelope: RealtimeEnvelope): Promise<void> {
-    if (envelope.sessionId) {
+    if (envelope.type === 'session.revoked' && envelope.sessionId) {
       this.sessionClosures.get(envelope.sessionId)?.next();
       return;
     }
+    const rule = eventRules.get(envelope.type);
+    const policy = envelope.policy;
+    if (!rule || rule.audience !== policy?.kind || (rule.audience && !policy?.actorAccountId)) return;
+    if (policy?.kind === 'visibleSameService') {
+      const data = envelope.data as { serviceKey?: string; senderAccountId?: string } | null;
+      if (!policy.serviceKey || envelope.targetServiceKey !== policy.serviceKey
+        || data?.serviceKey !== policy.serviceKey || data.senderAccountId !== policy.actorAccountId) return;
+    } else if (envelope.targetServiceKey !== undefined) {
+      return;
+    }
     await Promise.all((envelope.accountIds ?? []).map(async (accountId) => {
-      if (await this.isAudienceAllowed(accountId, envelope.policy)) {
-        const data = envelope.policy?.kind === 'relationshipPresence'
-          ? await this.presence.viewFor(envelope.policy.actorAccountId)
-          : envelope.data;
-        const event = this.event(envelope.type, data, envelope.occurredAt);
-        if (envelope.targetServiceKey) {
-          this.serviceStreams.get(this.serviceStreamKey(accountId, envelope.targetServiceKey))?.next(event);
-        } else {
-          this.accountStreams.get(accountId)?.next(event);
-        }
-      }
+      const stream = envelope.targetServiceKey
+        ? this.serviceStreams.get(this.serviceStreamKey(accountId, envelope.targetServiceKey))
+        : this.accountStreams.get(accountId);
+      if (!stream || !await this.isAudienceAllowed(accountId, policy)) return;
+      const data = policy?.kind === 'relationshipPresence'
+        ? await this.presence.viewFor(policy.actorAccountId)
+        : envelope.data;
+      stream.next(this.event(envelope.type, data, envelope.occurredAt));
     }));
   }
 

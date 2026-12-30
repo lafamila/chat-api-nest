@@ -122,9 +122,13 @@ export function validateProductionEnv(input = {}) {
   }
   if (!/^chat:prod(?::[a-z0-9_-]+)*$/.test(value('REDIS_PREFIX'))) errors.add('REDIS_PREFIX');
 
+  // No web settings is a supported exchange-only installation. Reject partial setup.
+  const web = ['CHAT_PUBLIC_URL', 'CHAT_OIDC_CLIENT_ID', 'CHAT_OIDC_CLIENT_SECRET',
+    'CHAT_WEB_ENCRYPTION_KEY', 'CHAT_SERVICE_WEBHOOK_SECRET'].some((key) => value(key));
   const issuerValue = value('AUTH_ISSUER_URL');
   const issuer = parseUrl(issuerValue, ['https:']);
-  if (!issuer || !dockerHost(issuer) || internalHost(issuer) || !cleanHttpUrl(issuer, issuerValue)) {
+  if (!issuer || !dockerHost(issuer) || internalHost(issuer) || !cleanHttpUrl(issuer, issuerValue)
+    || (web && issuer.origin !== issuerValue)) {
     errors.add('AUTH_ISSUER_URL');
   }
   for (const key of ['AUTH_API_BASE_URL', 'AUTH_JWKS_URL']) {
@@ -136,23 +140,31 @@ export function validateProductionEnv(input = {}) {
     }
   }
 
-  const allowedKeys = value('AUTH_ALLOWED_SERVICE_KEYS').split(',').map((key) => key.trim());
-  if (allowedKeys.some((key) => !/^[a-z0-9]+(?:[-_][a-z0-9]+)*$/.test(key) || isPlaceholder(key))) {
+  const bootstrap = value('AUTH_ALLOWED_SERVICE_KEYS');
+  if (bootstrap && bootstrap.split(',').map((key) => key.trim())
+    .some((key) => !/^[a-z0-9]+(?:[-_][a-z0-9]+)*$/.test(key) || isPlaceholder(key))) {
     errors.add('AUTH_ALLOWED_SERVICE_KEYS');
+  }
+
+  if (web) {
+    if (input.CHAT_PUBLIC_URL !== 'https://chat.lafamila.xyz') errors.add('CHAT_PUBLIC_URL');
+    if (input.CHAT_OIDC_CLIENT_ID !== 'chat-web') errors.add('CHAT_OIDC_CLIENT_ID');
+    if (isPlaceholder(value('CHAT_OIDC_CLIENT_SECRET'))) errors.add('CHAT_OIDC_CLIENT_SECRET');
+    if (!/^[a-f0-9]{64}$/i.test(value('CHAT_WEB_ENCRYPTION_KEY'))) errors.add('CHAT_WEB_ENCRYPTION_KEY');
+    const webhookSecret = value('CHAT_SERVICE_WEBHOOK_SECRET');
+    if (webhookSecret.length < 32 || isPlaceholder(webhookSecret)) errors.add('CHAT_SERVICE_WEBHOOK_SECRET');
   }
 
   const serviceKey = value('AUTH_SERVICE_KEY');
   const keyId = value('AUTH_SERVICE_KEY_ID');
   const secret = value('AUTH_SERVICE_SECRET');
-  if ((serviceKey && serviceKey !== 'chat') || ((keyId || secret) && serviceKey !== 'chat')) {
-    errors.add('AUTH_SERVICE_KEY');
-  }
-  if (Boolean(keyId) !== Boolean(secret)) {
+  if ((web || serviceKey || keyId || secret) && serviceKey !== 'chat') errors.add('AUTH_SERVICE_KEY');
+  if (!web && Boolean(keyId) !== Boolean(secret)) {
     errors.add('AUTH_SERVICE_KEY_ID');
     errors.add('AUTH_SERVICE_SECRET');
   }
-  if (keyId && (isPlaceholder(keyId) || !/^[a-z0-9._-]+$/i.test(keyId))) errors.add('AUTH_SERVICE_KEY_ID');
-  if (secret && isPlaceholder(secret)) errors.add('AUTH_SERVICE_SECRET');
+  if ((web || keyId) && (isPlaceholder(keyId) || !/^[a-z0-9._-]+$/i.test(keyId))) errors.add('AUTH_SERVICE_KEY_ID');
+  if ((web || secret) && isPlaceholder(secret)) errors.add('AUTH_SERVICE_SECRET');
 
   const origins = value('CHAT_ALLOWED_ORIGINS');
   if (origins && origins.split(',').some((entry) => {

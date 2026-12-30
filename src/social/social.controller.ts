@@ -1,22 +1,26 @@
 import { BadRequestException, Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { ChatSession } from '../auth/auth.types';
 import { SessionGuard } from '../auth/session.guard';
+import { RequireChatFeature } from '../common/chat-feature';
 import { CurrentSession } from '../common/current-session';
 import { optionalString, requiredString } from '../common/input';
 import { RateLimitGuard } from '../common/rate-limit.guard';
 import { SocialService } from './social.service';
 
 @UseGuards(SessionGuard, RateLimitGuard)
+@RequireChatFeature('friends')
 @Controller()
 export class SocialController {
   constructor(private readonly social: SocialService) {}
 
   @Get('profile')
+  @RequireChatFeature('enabled')
   profile(@CurrentSession() session: ChatSession) {
     return this.social.profile(session.account.id);
   }
 
   @Patch('profile')
+  @RequireChatFeature('enabled')
   updateProfile(@CurrentSession() session: ChatSession, @Body() body: Record<string, unknown>) {
     return this.social.updateProfile(session.account.id, requiredString(body.name, 'name', 100));
   }

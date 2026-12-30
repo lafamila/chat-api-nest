@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { AuthService } from '../dist/auth/auth.service.js';
 import { SessionService } from '../dist/auth/session.service.js';
+import { PolicyService } from '../dist/policy/policy.service.js';
 
 const localLoginIdClaim = 'https://lafamila.xyz/claims/local_login_id';
 const issuer = 'https://auth.example';
 
 test('signed auth tokens distinguish actual local IDs from display usernames', async (t) => {
-  const keys = ['AUTH_ALLOWED_SERVICE_KEYS', 'AUTH_ISSUER_URL'];
+  const keys = ['AUTH_ISSUER_URL'];
   const prior = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   t.after(() => {
     for (const key of keys) {
@@ -16,7 +17,7 @@ test('signed auth tokens distinguish actual local IDs from display usernames', a
       else process.env[key] = prior[key];
     }
   });
-  Object.assign(process.env, { AUTH_ALLOWED_SERVICE_KEYS: 'game-platform', AUTH_ISSUER_URL: issuer });
+  process.env.AUTH_ISSUER_URL = issuer;
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const service = new AuthService();
   service.jwks = createLocalJWKSet({ keys: [await exportJWK(publicKey)] });
@@ -65,13 +66,16 @@ test('session exchange and revalidation preserve null loginId and the public nam
     id: 'session-id', account_id: 'social-person', login_id: null, name: 'Social Person',
     service_key: 'game-platform', expires_at: new Date(Date.now() + 60_000),
   };
-  const sessions = new SessionService({
+  const db = {
     transaction: async callback => callback({ query: async (sql, params) => {
+      if (sql.includes('FROM chat_service_policies')) return db.query(sql, params);
       writes.push({ sql, params });
       return { rows: [row] };
     } }),
     one: async () => row,
-  });
+    query: async (_sql, [serviceKey]) => ({ rows: serviceKey === row.service_key ? [{ enabled: true }] : [] }),
+  };
+  const sessions = new SessionService(db, new PolicyService(db));
   const exchanged = await sessions.exchange({
     accountId: row.account_id, loginId: null, name: row.name,
     serviceKey: row.service_key, permission: 'visitor', expiresAt: Date.now() + 60_000,
